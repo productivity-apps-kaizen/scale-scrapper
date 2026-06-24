@@ -1,0 +1,18 @@
+[Unit]
+Description=Sync pending weight entries to MongoDB on boot
+After=network-online.target
+Wants=network-online.target
+Before=scale.service
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/home/pi/scale-scrapper
+ExecStart=/home/pi/scale-scrapper/venv/bin/python3 /home/pi/scale-scrapper/sync.py
+StandardOutput=append:/home/pi/scale-scrapper/scale.log
+StandardError=append:/home/pi/scale-scrapper/scale.log
+Environment=PYTHONUNBUFFERED=1
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

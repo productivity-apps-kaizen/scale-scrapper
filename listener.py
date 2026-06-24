@@ -30,7 +30,7 @@ from bleak import BleakClient, BleakScanner
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 
-from storage import save_reading, push_alert
+from storage import save_reading, push_alert, sync_missing
 from metrics import compute as compute_metrics, age_from_dob
 
 
@@ -181,7 +181,8 @@ async def read_from_scale(device: BLEDevice, cfg: dict) -> tuple[float | None, i
     return weight, impedance
 
 
-async def process_reading(cfg: dict, weight: float, impedance: int | None):
+async def process_reading(cfg: dict, weight: float, impedance: int | None) -> bool:
+    """Process and save a reading. Returns True if MongoDB save succeeded."""
     print(f"\n==> Weight: {weight:.1f} kg")
 
     metrics = None
@@ -200,7 +201,10 @@ async def process_reading(cfg: dict, weight: float, impedance: int | None):
         print(f"    Lean mass: {metrics['lean_mass_kg']} kg")
         print(f"    BMR:       {metrics['bmr_kcal']} kcal/day")
 
-    await asyncio.to_thread(save_reading, cfg, weight, impedance, metrics)
+    synced = await asyncio.to_thread(save_reading, cfg, weight, impedance, metrics)
+    if not synced:
+        print("  MongoDB save failed — will retry after active window closes.", flush=True)
+    return synced
 
 
 def seconds_until_window(start_hour: int) -> float:
@@ -242,14 +246,37 @@ async def watch(cfg: dict, one_shot: bool):
         print("Just step on the scale whenever you like.\n")
 
     last_reading_at: datetime | None = None
+    _post_window_synced = False  # track whether we've run the post-window sync today
 
     while True:
         if not in_active_window(cfg):
+            # On first iteration outside the window, retry MongoDB sync for up to 1 hour.
+            # This catches readings whose save was interrupted (e.g. Wi-Fi was down).
+            if not _post_window_synced:
+                _post_window_synced = True
+                retry_deadline = datetime.now() + timedelta(hours=1)
+                print("Active window closed. Checking for unsynced entries...", flush=True)
+                while datetime.now() < retry_deadline:
+                    try:
+                        n = await asyncio.to_thread(sync_missing, cfg, True)
+                        if n:
+                            print(f"Post-window sync: pushed {n} missing entr{'y' if n == 1 else 'ies'}.", flush=True)
+                        else:
+                            print("Post-window sync: all entries up to date.", flush=True)
+                        break  # success — stop retrying
+                    except Exception as e:
+                        mins_left = int((retry_deadline - datetime.now()).total_seconds() // 60)
+                        print(f"Post-window sync failed ({e}) — retrying in 5 min ({mins_left} min left).", flush=True)
+                        await asyncio.sleep(300)
+                else:
+                    print("Post-window sync timed out after 1 hour. Will retry on next boot.", flush=True)
+
             secs = seconds_until_window(start_hour)
             wake = datetime.now() + timedelta(seconds=secs)
-            print(f"Outside active window. Sleeping until {wake.strftime('%H:%M')}...")
+            print(f"Outside active window. Sleeping until {wake.strftime('%H:%M')}...", flush=True)
             await asyncio.sleep(secs)
-            print(f"Active window open. Watching for scale...\n")
+            _post_window_synced = False  # reset for the new day
+            print(f"Active window open. Watching for scale...\n", flush=True)
             continue
 
         devices = await BleakScanner.discover(timeout=5.0)
@@ -275,6 +302,54 @@ async def watch(cfg: dict, one_shot: bool):
         await asyncio.sleep(1)
 
 
+SHUTDOWN_FILE = Path(__file__).parent / "last_shutdown.json"
+
+
+def write_shutdown_record(signum: int, cfg: dict) -> None:
+    """Write shutdown reason to disk and fire ntfy — called synchronously from signal handler."""
+    import json as _json
+
+    temp = read_cpu_temp()
+    now = datetime.now()
+    now_utc = datetime.now(timezone.utc)
+
+    if temp and temp >= 78:
+        reason = "thermal shutdown"
+        detail = f"CPU was at {temp:.1f}°C — overheating"
+        tags = "warning,thermometer"
+    elif signum == signal.SIGTERM:
+        reason = "SIGTERM (systemd)"
+        detail = "systemd sent SIGTERM — likely reboot, shutdown, or service stop"
+        tags = "warning,electric_plug"
+    elif signum == signal.SIGINT:
+        reason = "SIGINT (keyboard interrupt)"
+        detail = "Ctrl-C or manual interrupt"
+        tags = "warning,electric_plug"
+    else:
+        reason = f"signal {signum}"
+        detail = f"Received signal {signum}"
+        tags = "warning,electric_plug"
+
+    temp_str = f"{temp:.1f}°C" if temp is not None else "unknown"
+    time_str = now.strftime("%H:%M:%S")
+
+    record = {
+        "timestamp": now_utc.isoformat(),
+        "signal": signum,
+        "reason": reason,
+        "detail": detail,
+        "cpu_temp_c": temp,
+    }
+    try:
+        SHUTDOWN_FILE.write_text(_json.dumps(record))
+    except Exception as e:
+        print(f"  Could not write shutdown record: {e}", flush=True)
+
+    msg = f"Shutdown at {time_str} — {reason}. CPU: {temp_str}. {detail}."
+    print(f"Shutdown signal received: {reason} (CPU {temp_str})", flush=True)
+    push_alert(cfg, f"Pi shutting down — {reason}", msg, tags=tags)
+
+
 async def main():
     one_shot = "--daemon" not in sys.argv
     cfg = load_config()
@@ -282,13 +357,12 @@ async def main():
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
 
-    def on_shutdown():
-        print("Shutdown signal received.", flush=True)
-        push_alert(cfg, "Scale listener shutting down", "The Pi scale listener received a shutdown signal and is stopping.", tags="warning,electric_plug")
+    def on_shutdown(signum: int):
+        write_shutdown_record(signum, cfg)
         shutdown_event.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, on_shutdown)
+        loop.add_signal_handler(sig, lambda s=sig: on_shutdown(s))
 
     tasks = [asyncio.create_task(watch(cfg, one_shot=one_shot))]
     if not one_shot and not IS_MACOS:

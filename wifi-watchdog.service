@@ -1,0 +1,7 @@
+[Unit]
+Description=Wi-Fi watchdog - reconnect wlan1 if ping fails
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/pi/scale-scrapper/wifi-watchdog.sh
