@@ -23,7 +23,7 @@ import json
 import signal
 import sys
 import platform
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
@@ -279,7 +279,12 @@ async def watch(cfg: dict, one_shot: bool):
             print(f"Active window open. Watching for scale...\n", flush=True)
             continue
 
-        devices = await BleakScanner.discover(timeout=5.0)
+        try:
+            devices = await BleakScanner.discover(timeout=5.0)
+        except Exception as bt_err:
+            print(f"  BLE scan error ({bt_err.__class__.__name__}): {bt_err} — retrying in 10s", flush=True)
+            await asyncio.sleep(10)
+            continue
 
         for device in devices:
             if not device_matches(device, cfg):
