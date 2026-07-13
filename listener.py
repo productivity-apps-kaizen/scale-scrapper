@@ -61,8 +61,9 @@ async def monitor_temperature(cfg: dict):
         await asyncio.sleep(TEMP_CHECK_INTERVAL)
         temp = read_cpu_temp()
         if temp is not None and temp >= TEMP_WARN_C:
-            print(f"WARNING: CPU temp {temp:.1f}°C", flush=True)
-            push_alert(cfg, f"Pi overheating: {temp:.1f}°C", f"CPU temperature is {temp:.1f}°C — scale listener may shut down soon.", tags="warning,thermometer")
+            temp_f = temp * 9 / 5 + 32
+            print(f"WARNING: CPU temp {temp:.1f}°C / {temp_f:.1f}°F", flush=True)
+            push_alert(cfg, f"Pi overheating: {temp:.1f}°C / {temp_f:.1f}°F", f"CPU temperature is {temp:.1f}°C ({temp_f:.1f}°F) — scale listener may shut down soon.", tags="warning,thermometer")
 
 
 def load_config() -> dict:
@@ -245,6 +246,18 @@ async def watch(cfg: dict, one_shot: bool):
     else:
         print("Just step on the scale whenever you like.\n")
 
+    # Wait for Bluetooth to be ready before entering the main loop
+    for _bt_attempt in range(30):
+        try:
+            import subprocess
+            result = subprocess.run(["hciconfig"], capture_output=True, text=True)
+            if "UP RUNNING" in result.stdout:
+                break
+        except Exception:
+            pass
+        print(f"  Waiting for Bluetooth... ({_bt_attempt + 1}/30)", flush=True)
+        await asyncio.sleep(5)
+
     last_reading_at: datetime | None = None
     _post_window_synced = False  # track whether we've run the post-window sync today
 
@@ -274,7 +287,12 @@ async def watch(cfg: dict, one_shot: bool):
             secs = seconds_until_window(start_hour)
             wake = datetime.now() + timedelta(seconds=secs)
             print(f"Outside active window. Sleeping until {wake.strftime('%H:%M')}...", flush=True)
-            await asyncio.sleep(secs)
+            # Sleep in short chunks, re-checking the wall clock each time.
+            # A single long sleep breaks if the clock jumps (Pi has no RTC —
+            # on boot the time is wrong until NTP syncs, so a sleep computed
+            # from the stale clock can overshoot by many hours).
+            while not in_active_window(cfg):
+                await asyncio.sleep(60)
             _post_window_synced = False  # reset for the new day
             print(f"Active window open. Watching for scale...\n", flush=True)
             continue
@@ -318,9 +336,11 @@ def write_shutdown_record(signum: int, cfg: dict) -> None:
     now = datetime.now()
     now_utc = datetime.now(timezone.utc)
 
+    temp_f = (temp * 9 / 5 + 32) if temp is not None else None
+
     if temp and temp >= 78:
         reason = "thermal shutdown"
-        detail = f"CPU was at {temp:.1f}°C — overheating"
+        detail = f"CPU was at {temp:.1f}°C ({temp_f:.1f}°F) — overheating"
         tags = "warning,thermometer"
     elif signum == signal.SIGTERM:
         reason = "SIGTERM (systemd)"
@@ -335,7 +355,7 @@ def write_shutdown_record(signum: int, cfg: dict) -> None:
         detail = f"Received signal {signum}"
         tags = "warning,electric_plug"
 
-    temp_str = f"{temp:.1f}°C" if temp is not None else "unknown"
+    temp_str = f"{temp:.1f}°C ({temp_f:.1f}°F)" if temp is not None else "unknown"
     time_str = now.strftime("%H:%M:%S")
 
     record = {
